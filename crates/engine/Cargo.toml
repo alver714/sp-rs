@@ -1,0 +1,30 @@
+[package]
+name = "sp-engine"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+sp-proto.workspace = true
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+futures.workspace = true
+tracing.workspace = true
+dirs.workspace = true
+rand.workspace = true
+reqwest.workspace = true
+librespot-core.workspace = true
+librespot-playback.workspace = true
+librespot-oauth.workspace = true
+librespot-metadata.workspace = true
+rustfft.workspace = true
+sha2.workspace = true
+base64.workspace = true
+toml.workspace = true
+
+# librespot-core 0.8 собирается через vergen-gitcl 1.0, который несовместим с vergen 9.1
+# (разные vergen-lib). Lock-файл это чинит, но `cargo install` без --locked его не читает,
+# поэтому закрепляем версию здесь: в графе может быть только одна vergen 9.x.
+[build-dependencies]
+vergen = { version = "=9.0.6", default-features = false }
