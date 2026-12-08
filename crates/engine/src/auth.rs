@@ -169,8 +169,11 @@ pub async fn oauth_flow(client_id: &str, scopes: &[&str]) -> Result<WebToken> {
         .with_context(|| format!("порт {REDIRECT_PORT} занят — закрой то, что его держит"))?;
 
     println!("  Открываю браузер. Если не открылся, перейди по ссылке:\n  {url}\n");
-    let _ = std::process::Command::new("open")
+    let opener = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
+    let _ = std::process::Command::new(opener)
         .arg(url.as_str())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
         .status();
 
     let expected_state = state.clone();

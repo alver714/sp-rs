@@ -18,8 +18,21 @@ jobs:
             os: macos-latest
           - target: x86_64-apple-darwin
             os: macos-latest
+          # Linux собираем в Debian bookworm (glibc 2.36): бинарь пойдёт на Ubuntu 22.04+, Debian 12+, Fedora 37+.
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-latest
+            container: debian:bookworm
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-24.04-arm
+            container: debian:bookworm
     runs-on: ${{ matrix.os }}
+    container: ${{ matrix.container }}
     steps:
+      - name: linux deps
+        if: runner.os == 'Linux'
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates curl git build-essential pkg-config libasound2-dev libssl-dev
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -36,7 +49,7 @@ jobs:
           cp target/${{ matrix.target }}/release/sp "$name/"
           cp README.md LICENSE "$name/"
           tar czf "$name.tar.gz" "$name"
-          shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256"
+          if command -v sha256sum >/dev/null; then sha256sum "$name.tar.gz"; else shasum -a 256 "$name.tar.gz"; fi > "$name.tar.gz.sha256"
       - uses: actions/upload-artifact@v4
         with:
           name: sp-${{ matrix.target }}

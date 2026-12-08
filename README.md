@@ -36,7 +36,8 @@
 
 ## Требования
 
-- macOS (Apple Silicon или Intel); на Linux должно собраться из исходников, но не проверялось;
+- macOS (Apple Silicon или Intel) или Linux x86_64/arm64 (glibc 2.36+: Ubuntu 22.04+, Debian 12+, Fedora 37+;
+  нужны ALSA и OpenSSL 3, а на десктопе они обычно уже стоят; PipeWire и PulseAudio работают через ALSA);
 - Spotify **Premium**.
 
 ## Установка
