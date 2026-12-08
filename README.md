@@ -36,14 +36,25 @@
 
 ## Требования
 
-- macOS (на Linux тоже должно собраться, но не проверялось);
-- Spotify **Premium**;
-- Rust 1.85+.
+- macOS (Apple Silicon или Intel); на Linux должно собраться из исходников, но не проверялось;
+- Spotify **Premium**.
 
 ## Установка
 
+Одной строкой, Rust не нужен:
+
 ```bash
-cargo install --locked --path crates/sp
+curl -fsSL https://raw.githubusercontent.com/alver714/sp-rs/main/install.sh | sh
+```
+
+Скрипт скачивает готовую сборку из [последнего релиза](https://github.com/alver714/sp-rs/releases/latest),
+сверяет контрольную сумму и кладёт `sp` в `~/.local/bin` (другая папка: `SP_INSTALL_DIR=...`,
+конкретная версия: `SP_VERSION=v0.1.0`). Обновление делается той же командой, а удаление командой `rm ~/.local/bin/sp`.
+
+Из исходников (Rust 1.85+):
+
+```bash
+cargo install --locked --git https://github.com/alver714/sp-rs sp
 ```
 
 ## Вход
