@@ -24,3 +24,4 @@ crossterm.workspace = true
 clap.workspace = true
 image.workspace = true
 unicode-width.workspace = true
+ab_glyph.workspace = true

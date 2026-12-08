@@ -94,7 +94,16 @@ impl Client {
             .tx
             .send(line)
             .map_err(|_| anyhow!("демон отключился"))?;
-        let resp = rx.await.map_err(|_| anyhow!("демон отключился"))?;
+        // старый демон молча игнорирует незнакомые команды — не ждём вечно
+        let resp = match tokio::time::timeout(std::time::Duration::from_secs(30), rx).await {
+            Ok(r) => r.map_err(|_| anyhow!("демон отключился"))?,
+            Err(_) => {
+                self.inner.pending.lock().unwrap().remove(&id);
+                return Err(anyhow!(
+                    "демон не ответил — возможно, он старой версии: sp stop, затем sp"
+                ));
+            }
+        };
         match resp {
             Response::Error(e) => Err(anyhow!(e)),
             other => Ok(other),

@@ -1,11 +1,13 @@
 //! Полноэкранный плеер: библиотека слева, список в центре, обложка и текст справа,
 //! плеер и строка ввода внизу. Печать — поиск, `/` — команды.
 
+pub mod bigtext;
 pub mod cover;
 pub mod input;
 pub mod term;
 pub mod theme;
 mod view;
+pub mod viz;
 
 #[cfg(test)]
 mod snapshot;
@@ -15,7 +17,8 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use futures::StreamExt;
 use ratatui::crossterm::event::{
-    Event as TermEvent, EventStream, KeyCode, KeyEvent, KeyEventKind, KeyModifiers,
+    Event as TermEvent, EventStream, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton,
+    MouseEvent, MouseEventKind,
 };
 use sp_proto::client::Client;
 use sp_proto::{
@@ -28,6 +31,7 @@ use cover::CoverCache;
 use input::Input;
 use term::Tui;
 use theme::Theme;
+use viz::{Viz, VizMode};
 
 pub const LIKED_URI: &str = "spotify:collection:tracks";
 pub const LIKED_TITLE: &str = "Любимые треки";
@@ -58,6 +62,36 @@ pub const COMMANDS: &[Command] = &[
         name: "lyrics",
         args: "",
         help: "текст песни  ^T",
+    },
+    Command {
+        name: "viz",
+        args: "",
+        help: "полноэкранный визуализатор  ^V",
+    },
+    Command {
+        name: "seek",
+        args: "<1:23 | +30 | -10 | 50%>",
+        help: "перемотать: время, сдвиг или процент",
+    },
+    Command {
+        name: "vocals",
+        args: "[0-100]",
+        help: "караоке без голоса: сколько голоса оставить (v в караоке)",
+    },
+    Command {
+        name: "karaoke",
+        args: "",
+        help: "караоке: крупный текст с заливкой",
+    },
+    Command {
+        name: "devices",
+        args: "",
+        help: "мои устройства Spotify: перенести музыку",
+    },
+    Command {
+        name: "eq",
+        args: "[пресет | 5 чисел дБ]",
+        help: "эквалайзер: bass, vocal, treble, loudness, flat…",
     },
     Command {
         name: "play",
@@ -120,6 +154,7 @@ pub const COMMANDS: &[Command] = &[
 pub enum LibItem {
     Liked,
     Queue,
+    Devices,
     Playlist(usize),
 }
 
@@ -137,6 +172,7 @@ pub enum Item {
     SearchTrack(usize),
     SearchColl(CollectionKind, usize),
     Link(String),
+    Device(usize),
 }
 
 pub enum Row {
@@ -152,6 +188,8 @@ pub enum ViewKind {
     Queue,
     Lyrics,
     Help,
+    Eq,
+    Devices,
 }
 
 pub struct ListView {
@@ -160,6 +198,7 @@ pub struct ListView {
     pub uri: Option<String>,
     pub tracks: Vec<Track>,
     pub colls: Vec<Collection>,
+    pub devices: Vec<sp_proto::Device>,
     pub loading: bool,
     pub error: Option<String>,
     pub sel: usize,
@@ -177,6 +216,7 @@ impl ListView {
             uri: None,
             tracks: vec![],
             colls: vec![],
+            devices: vec![],
             loading: false,
             error: None,
             sel: 0,
@@ -224,6 +264,56 @@ pub struct LayoutInfo {
     pub list_height: u16,
     pub big_cover: Option<(u16, u16)>,
     pub small_cover: Option<(u16, u16)>,
+    /// Полоса прогресса: x, y, ширина — для мыши.
+    pub progress: Option<(u16, u16, u16)>,
+    /// Область плеера: колёсико над ней перематывает.
+    pub player: Option<ratatui::layout::Rect>,
+    /// Область библиотеки: колёсико над ней листает библиотеку.
+    pub library: Option<ratatui::layout::Rect>,
+}
+
+/// Перемотка, которая ещё не отправлена: клавиши копят шаги, мышь тянет ползунок.
+#[derive(Debug, Clone, Copy)]
+pub struct PendingSeek {
+    pub target: u32,
+    last: Instant,
+    streak: u32,
+    pub dragging: bool,
+}
+
+/// Шаг перемотки растёт, пока клавишу держат: 5 с → 10 → 20 → 30 → 60.
+pub fn seek_step_ms(streak: u32) -> i64 {
+    match streak {
+        0..=2 => 5_000,
+        3..=5 => 10_000,
+        6..=9 => 20_000,
+        10..=14 => 30_000,
+        _ => 60_000,
+    }
+}
+
+/// Разбирает `/seek`: `1:23`, `83`, `+30`, `-1:00`, `50%`. Возвращает абсолютную позицию.
+pub fn parse_seek_arg(arg: &str, pos: u32, dur: u32) -> Option<u32> {
+    let a = arg.trim();
+    if let Some(p) = a.strip_suffix('%') {
+        let p: f64 = p.trim().parse().ok()?;
+        return Some((dur as f64 * p.clamp(0.0, 100.0) / 100.0) as u32);
+    }
+    let (sign, body) = match a.chars().next()? {
+        '+' => (1i64, &a[1..]),
+        '-' => (-1, &a[1..]),
+        _ => (0, a),
+    };
+    let ms: i64 = match body.split_once(':') {
+        Some((m, s)) => (m.trim().parse::<i64>().ok()? * 60 + s.trim().parse::<i64>().ok()?) * 1000,
+        None => (body.trim().parse::<f64>().ok()? * 1000.0) as i64,
+    };
+    let target = if sign == 0 {
+        ms
+    } else {
+        pos as i64 + sign * ms
+    };
+    Some(target.clamp(0, dur.saturating_sub(500) as i64) as u32)
 }
 
 enum Msg {
@@ -265,11 +355,22 @@ pub struct App {
     pub search: SearchState,
     pub flash: Option<(String, NoticeLevel, Instant)>,
     pub layout: LayoutInfo,
+    devices_at: Instant,
     tx: mpsc::UnboundedSender<Msg>,
     seq: u64,
     pub started: Instant,
     library_requested: bool,
     stop_daemon: bool,
+    pub viz: Option<Viz>,
+    viz_mode: VizMode,
+    /// Шрифт для крупного текста караоке (`None` — ещё не загружали).
+    pub bigfont: Option<Option<bigtext::BigFont>>,
+    /// Последнее «сколько убрать», чтобы `v` возвращал его.
+    last_vocal_cut: u8,
+    pub seek: Option<PendingSeek>,
+    /// Время последнего клика — для двойного клика.
+    last_click: Option<(Instant, u16, u16)>,
+    pub eq_band: usize,
 }
 
 fn matches(needles: &[String], hay: &str) -> bool {
@@ -308,11 +409,19 @@ impl App {
             search: SearchState::default(),
             flash: None,
             layout: LayoutInfo::default(),
+            devices_at: Instant::now(),
             tx,
             seq: 0,
             started: Instant::now(),
             library_requested: false,
             stop_daemon: false,
+            viz: None,
+            viz_mode: VizMode::Bars,
+            bigfont: None,
+            last_vocal_cut: 100,
+            seek: None,
+            last_click: None,
+            eq_band: 0,
         }
     }
 
@@ -340,6 +449,7 @@ impl App {
 
     pub fn lyrics_visible(&self) -> bool {
         (self.layout.show_right && self.right == RightPane::Lyrics)
+            || self.viz.as_ref().is_some_and(|v| v.mode.wants_lyrics())
             || self
                 .stack
                 .last()
@@ -394,8 +504,16 @@ impl App {
                 }
             }
             Event::Spectrum(b) => {
+                if let Some(v) = self.viz.as_mut() {
+                    v.on_spectrum(&b);
+                }
                 self.spectrum = b;
                 self.last_spectrum = Instant::now();
+            }
+            Event::Wave(w) => {
+                if let Some(v) = self.viz.as_mut() {
+                    v.on_wave(w);
+                }
             }
             Event::TrackStarted(_) => {}
             Event::Notice { level, text } => self.flash(level, text),
@@ -430,6 +548,7 @@ impl App {
                         v.tracks = tracks;
                     }
                     Ok(Response::Collections(colls)) => v.colls = colls,
+                    Ok(Response::Devices(d)) => v.devices = d,
                     Ok(_) => {}
                     Err(e) => v.error = Some(e),
                 }
@@ -497,6 +616,11 @@ impl App {
                 self.flash = None;
             }
         }
+        if self.last_spectrum.elapsed() > Duration::from_millis(400) {
+            if let Some(v) = self.viz.as_mut() {
+                v.on_silence();
+            }
+        }
         if self.last_spectrum.elapsed() > Duration::from_millis(400) && !self.spectrum.is_empty() {
             for v in self.spectrum.iter_mut() {
                 *v = (*v as f32 * 0.8) as u8;
@@ -516,11 +640,37 @@ impl App {
             self.theme.accent = theme::SPOTIFY_GREEN;
         }
         let big = self.layout.big_cover;
-        let small = self.layout.small_cover;
+        // если обложка нигде не видна (визуализатор), всё равно берём из неё цвет
+        let small = self.layout.small_cover.or(big.is_none().then_some((8, 4)));
         let a1 = self.want_cover(big_url, big);
         let a2 = self.want_cover(small_url, small);
         if let Some(a) = a1.or(a2) {
             self.theme.accent = a;
+        }
+        // клавиши отпустили — отправляем перемотку одним запросом
+        if self
+            .seek
+            .is_some_and(|p| !p.dragging && p.last.elapsed() > Duration::from_millis(280))
+        {
+            self.commit_seek();
+        }
+        // список устройств обновляется сам, пока открыт
+        if self.devices_at.elapsed() > Duration::from_secs(5) {
+            if let Some(v) = self
+                .stack
+                .last()
+                .filter(|v| v.kind == ViewKind::Devices && !v.loading)
+            {
+                let seq = v.seq;
+                self.devices_at = Instant::now();
+                let c = self.client.clone();
+                let tx = self.tx.clone();
+                tokio::spawn(async move {
+                    if let Ok(r) = c.request(Request::Devices).await {
+                        let _ = tx.send(Msg::List(seq, Ok(r)));
+                    }
+                });
+            }
         }
         if let Some(due) = self.search.due {
             if Instant::now() >= due {
@@ -578,6 +728,15 @@ impl App {
         }
         self.stack.push(v);
         self.focus = Focus::List;
+    }
+
+    fn open_devices(&mut self, replace: bool) {
+        self.devices_at = Instant::now();
+        self.open_view(
+            ListView::new("Устройства", ViewKind::Devices),
+            Some(Request::Devices),
+            replace,
+        );
     }
 
     fn open_liked(&mut self, replace: bool) {
@@ -666,6 +825,7 @@ impl App {
         let mut rows = vec![
             Row::Item(Item::Lib(LibItem::Liked)),
             Row::Item(Item::Lib(LibItem::Queue)),
+            Row::Item(Item::Lib(LibItem::Devices)),
             Row::Header("Плейлисты".into()),
         ];
         match (&self.playlists, &self.playlists_error) {
@@ -732,8 +892,16 @@ impl App {
             ViewKind::Queue => (0..self.st.up_next.len())
                 .map(|i| Row::Item(Item::QueueTrack(i)))
                 .collect(),
-            ViewKind::Lyrics | ViewKind::Help => vec![],
+            ViewKind::Devices => (0..v.devices.len())
+                .map(|i| Row::Item(Item::Device(i)))
+                .collect(),
+            ViewKind::Lyrics | ViewKind::Help | ViewKind::Eq => vec![],
         };
+        if rows.is_empty() && v.kind == ViewKind::Devices {
+            return vec![Row::Note(
+                "устройств не видно — открой Spotify на телефоне, колонке или ТВ".into(),
+            )];
+        }
         if rows.is_empty()
             && matches!(
                 v.kind,
@@ -948,6 +1116,14 @@ impl App {
             Item::Lib(LibItem::Queue) => {
                 self.open_view(ListView::new("Очередь", ViewKind::Queue), None, true);
             }
+            Item::Lib(LibItem::Devices) => self.open_devices(true),
+            Item::Device(i) => {
+                if let Some(d) = self.view().and_then(|v| v.devices.get(*i)).cloned() {
+                    self.flash(NoticeLevel::Info, format!("переношу на «{}»…", d.name));
+                    self.req(Request::Transfer { device_id: d.id });
+                    self.devices_at = Instant::now() - Duration::from_millis(3500);
+                }
+            }
             Item::Lib(_) | Item::ListColl(_) | Item::SearchColl(..) => {
                 let replace = matches!(item, Item::Lib(_));
                 if let Some(c) = self.item_coll(&item) {
@@ -1006,7 +1182,8 @@ impl App {
         let has_args = typed
             .split_once(' ')
             .is_some_and(|(_, a)| !a.trim().is_empty());
-        if !cmd.args.is_empty() && !has_args {
+        // аргументы в [скобках] необязательны — команда работает и без них
+        if !cmd.args.is_empty() && !cmd.args.starts_with('[') && !has_args {
             self.input.set(format!("/{} ", cmd.name));
             return Action::None;
         }
@@ -1059,6 +1236,10 @@ impl App {
             self.open_view(ListView::new("Очередь", ViewKind::Queue), None, true);
             return;
         }
+        if let Item::Lib(LibItem::Devices) = item {
+            self.open_devices(true);
+            return;
+        }
         if let Some(c) = self.item_coll(&item) {
             let replace = matches!(item, Item::Lib(_));
             self.open_collection(&c, replace);
@@ -1087,6 +1268,7 @@ impl App {
                     None => self.open_view(v, Some(Request::Playlists), true),
                 }
             }
+            "devices" | "d" => self.open_devices(false),
             "queue" | "q" => self.open_view(ListView::new("Очередь", ViewKind::Queue), None, true),
             "lyrics" => self.toggle_lyrics(),
             "play" | "p" => {
@@ -1128,6 +1310,18 @@ impl App {
                 let s = view::status_text(&self.st);
                 self.flash(NoticeLevel::Info, s);
             }
+            "viz" => self.toggle_viz(),
+            "seek" | "s" => self.seek_command(arg),
+            "vocals" | "novocals" | "voice" => self.vocals_command(arg),
+            "karaoke" | "k" => {
+                self.viz_mode = VizMode::Karaoke;
+                if self.viz.is_some() {
+                    self.set_viz_mode(VizMode::Karaoke);
+                } else {
+                    self.toggle_viz();
+                }
+            }
+            "eq" => self.eq_command(arg),
             "help" | "?" => self.open_view(
                 ListView::new("Клавиши и команды", ViewKind::Help),
                 None,
@@ -1143,6 +1337,382 @@ impl App {
             other => self.flash(NoticeLevel::Warn, format!("нет такой команды: /{other}")),
         }
         Action::None
+    }
+
+    // ---------- визуализатор ----------
+
+    fn toggle_viz(&mut self) {
+        if let Some(v) = self.viz.take() {
+            self.viz_mode = v.mode;
+            self.layout.big_cover = None;
+            self.req(Request::Subscribe {
+                spectrum: true,
+                wave: false,
+            });
+        } else {
+            self.input.clear();
+            self.viz = Some(Viz::new(self.viz_mode));
+            self.req(Request::Subscribe {
+                spectrum: true,
+                wave: true,
+            });
+            if self.lyrics_visible() {
+                self.request_lyrics();
+            }
+        }
+    }
+
+    fn set_viz_mode(&mut self, mode: VizMode) {
+        if let Some(v) = self.viz.as_mut() {
+            v.mode = mode;
+        }
+        self.viz_mode = mode;
+        if self.lyrics_visible() {
+            self.request_lyrics();
+        }
+    }
+
+    /// Клавиши в визуализаторе. `None` — передать обычной обработке.
+    fn on_viz_key(&mut self, k: KeyEvent, ctrl: bool) -> Option<Action> {
+        let mode = self.viz.as_ref()?.mode;
+        // ⇧ со стрелками — перемотка, как везде
+        if k.modifiers.contains(KeyModifiers::SHIFT)
+            && matches!(
+                k.code,
+                KeyCode::Up | KeyCode::Down | KeyCode::Left | KeyCode::Right
+            )
+        {
+            return None;
+        }
+        if ctrl {
+            return match k.code {
+                KeyCode::Char('v') | KeyCode::Char('c') => {
+                    self.toggle_viz();
+                    Some(Action::None)
+                }
+                _ => None,
+            };
+        }
+        match k.code {
+            KeyCode::Esc | KeyCode::Char('q') | KeyCode::Backspace => self.toggle_viz(),
+            KeyCode::Tab => self.set_viz_mode(mode.next()),
+            KeyCode::BackTab => self.set_viz_mode(mode.prev()),
+            KeyCode::Right if !k.modifiers.contains(KeyModifiers::SHIFT) => {
+                self.set_viz_mode(mode.next())
+            }
+            KeyCode::Left if !k.modifiers.contains(KeyModifiers::SHIFT) => {
+                self.set_viz_mode(mode.prev())
+            }
+            KeyCode::Char(c @ '1'..='7') => {
+                self.set_viz_mode(viz::MODES[c as usize - '1' as usize])
+            }
+            KeyCode::Char(' ') => self.req(Request::Toggle),
+            // караоке: v — убрать/вернуть голос, ↑↓ — сколько голоса оставить
+            KeyCode::Char('v') if mode == VizMode::Karaoke => self.toggle_vocals(),
+            KeyCode::Up if mode == VizMode::Karaoke => {
+                self.set_voice_level(self.voice_level() + 10)
+            }
+            KeyCode::Down if mode == VizMode::Karaoke => {
+                self.set_voice_level(self.voice_level().saturating_sub(10))
+            }
+            KeyCode::Char('+') | KeyCode::Char('=') | KeyCode::Up => {
+                self.req(Request::VolumeBy { delta: 5 })
+            }
+            KeyCode::Char('-') | KeyCode::Down => self.req(Request::VolumeBy { delta: -5 }),
+            KeyCode::Left | KeyCode::Right => return None,
+            _ => {}
+        }
+        Some(Action::None)
+    }
+
+    // ---------- перемотка ----------
+
+    /// Позиция для отображения: с учётом ещё не отправленной перемотки.
+    pub fn display_pos(&self) -> u32 {
+        self.seek
+            .map_or_else(|| self.st.position_now(), |p| p.target)
+    }
+
+    fn duration(&self) -> u32 {
+        self.st.track.as_ref().map_or(0, |t| t.duration_ms)
+    }
+
+    fn set_seek_target(&mut self, ms: i64, streak: u32, dragging: bool) {
+        let dur = self.duration();
+        if dur == 0 {
+            return;
+        }
+        let target = ms.clamp(0, dur.saturating_sub(500) as i64) as u32;
+        self.seek = Some(PendingSeek {
+            target,
+            last: Instant::now(),
+            streak,
+            dragging,
+        });
+    }
+
+    /// ⇧← ⇧→: шаг с ускорением, пока клавишу держат.
+    fn seek_step(&mut self, dir: i64) {
+        let (base, streak) = match self.seek {
+            Some(p) if p.last.elapsed() < Duration::from_millis(450) => (p.target, p.streak + 1),
+            Some(p) => (p.target, 0),
+            None => (self.st.position_now(), 0),
+        };
+        self.set_seek_target(base as i64 + dir * seek_step_ms(streak), streak, false);
+    }
+
+    fn commit_seek(&mut self) {
+        if let Some(p) = self.seek.take() {
+            self.req(Request::Seek { ms: p.target });
+            self.st.position_ms = p.target;
+            self.st.position_at = sp_proto::now_ms();
+        }
+    }
+
+    /// ⇧↑ ⇧↓: на предыдущую/следующую строку текста; без текста — ±30 с.
+    fn seek_line(&mut self, dir: i64) {
+        let uri = self.st.track.as_ref().map(|t| t.uri.clone());
+        let lines = match &self.lyrics {
+            LyricsState::Ready(u, Some(l)) if Some(u) == uri.as_ref() && !l.synced.is_empty() => {
+                l.synced.clone()
+            }
+            _ => {
+                self.request_lyrics();
+                let base = self.display_pos() as i64;
+                self.set_seek_target(base + dir * 30_000, 0, false);
+                return;
+            }
+        };
+        let pos = self.display_pos();
+        let cur = lines.iter().rposition(|l| l.ms <= pos + 300);
+        let target = if dir < 0 {
+            match cur {
+                // далеко от начала строки — сначала в её начало
+                Some(c) if pos.saturating_sub(lines[c].ms) > 2_000 => lines[c].ms,
+                Some(c) if c > 0 => lines[c - 1].ms,
+                _ => 0,
+            }
+        } else {
+            match cur {
+                Some(c) => match lines.get(c + 1) {
+                    Some(n) => n.ms,
+                    None => return,
+                },
+                None => lines[0].ms,
+            }
+        };
+        // чуть раньше строки, чтобы не пропустить первое слово
+        self.set_seek_target(target.saturating_sub(250) as i64, 0, false);
+    }
+
+    fn seek_command(&mut self, arg: &str) {
+        let dur = self.duration();
+        if dur == 0 {
+            return self.flash(NoticeLevel::Warn, "ничего не играет");
+        }
+        match parse_seek_arg(arg, self.display_pos(), dur) {
+            Some(ms) => {
+                self.set_seek_target(ms as i64, 0, false);
+                self.commit_seek();
+            }
+            None => self.flash(
+                NoticeLevel::Warn,
+                "/seek 1:23 · /seek +30 · /seek -10 · /seek 50%",
+            ),
+        }
+    }
+
+    // ---------- мышь ----------
+
+    fn progress_ms_at(&self, col: u16) -> Option<u32> {
+        let (x, _, w) = self.layout.progress?;
+        let dur = self.duration();
+        if dur == 0 || w < 2 {
+            return None;
+        }
+        let frac = (col.clamp(x, x + w - 1) - x) as f64 / (w - 1) as f64;
+        Some((frac * dur as f64) as u32)
+    }
+
+    fn on_mouse(&mut self, m: MouseEvent) -> Action {
+        let on_progress = self
+            .layout
+            .progress
+            .is_some_and(|(x, y, w)| m.row == y && m.column + 1 >= x && m.column <= x + w);
+        let inside = |r: Option<ratatui::layout::Rect>| {
+            r.is_some_and(|r| {
+                m.column >= r.x && m.column < r.right() && m.row >= r.y && m.row < r.bottom()
+            })
+        };
+        match m.kind {
+            MouseEventKind::Down(MouseButton::Left) if on_progress => {
+                if let Some(ms) = self.progress_ms_at(m.column) {
+                    self.set_seek_target(ms as i64, 0, true);
+                }
+            }
+            MouseEventKind::Drag(MouseButton::Left) if self.seek.is_some_and(|p| p.dragging) => {
+                if let Some(ms) = self.progress_ms_at(m.column) {
+                    self.set_seek_target(ms as i64, 0, true);
+                }
+            }
+            MouseEventKind::Up(MouseButton::Left) if self.seek.is_some_and(|p| p.dragging) => {
+                self.commit_seek()
+            }
+            MouseEventKind::Down(MouseButton::Left) => {
+                // двойной клик по строке списка — то же, что enter
+                let double = self.last_click.is_some_and(|(t, x, y)| {
+                    t.elapsed() < Duration::from_millis(400) && x == m.column && y == m.row
+                });
+                self.last_click = Some((Instant::now(), m.column, m.row));
+                if double && self.viz.is_none() {
+                    return self.activate();
+                }
+            }
+            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
+                let dir = if m.kind == MouseEventKind::ScrollUp {
+                    1
+                } else {
+                    -1
+                };
+                if self.viz.is_some() || inside(self.layout.player) {
+                    self.seek_step(dir);
+                } else if inside(self.layout.library) && !self.searching() && !self.cmd_open() {
+                    self.focus = Focus::Library;
+                    self.move_sel(-dir as i32);
+                } else {
+                    if self.focus == Focus::Library && !self.searching() {
+                        self.focus = Focus::List;
+                    }
+                    self.move_sel(-dir as i32);
+                }
+            }
+            _ => {}
+        }
+        Action::None
+    }
+
+    // ---------- голос (караоке) ----------
+
+    /// Сколько голоса слышно, 0..=100.
+    pub fn voice_level(&self) -> u8 {
+        100 - self.st.vocal_cut.min(100)
+    }
+
+    fn set_voice_level(&mut self, level: u8) {
+        let cut = 100 - level.min(100);
+        if cut > 0 {
+            self.last_vocal_cut = cut;
+        }
+        self.st.vocal_cut = cut;
+        self.req(Request::Vocals { cut });
+        let msg = match cut {
+            0 => "голос: как в записи".to_string(),
+            100 => "голос убран".to_string(),
+            _ => format!("голос: {}%", 100 - cut),
+        };
+        self.flash(NoticeLevel::Info, msg);
+    }
+
+    fn toggle_vocals(&mut self) {
+        if self.st.vocal_cut > 0 {
+            self.set_voice_level(100);
+        } else {
+            self.set_voice_level(100 - self.last_vocal_cut);
+        }
+    }
+
+    fn vocals_command(&mut self, arg: &str) {
+        match arg.trim().trim_end_matches('%').parse::<u8>() {
+            Ok(v) => self.set_voice_level(v),
+            Err(_) if arg.trim().is_empty() => self.toggle_vocals(),
+            Err(_) => self.flash(
+                NoticeLevel::Warn,
+                "/vocals 0–100 — сколько голоса оставить; без числа — вкл/выкл",
+            ),
+        }
+    }
+
+    // ---------- эквалайзер ----------
+
+    fn eq_command(&mut self, arg: &str) {
+        if arg.is_empty() {
+            self.open_view(ListView::new("Эквалайзер", ViewKind::Eq), None, false);
+            return;
+        }
+        let nums: Vec<f32> = arg
+            .split_whitespace()
+            .filter_map(|w| w.trim_start_matches('+').parse().ok())
+            .collect();
+        if nums.len() == sp_engine::eq::BANDS {
+            self.set_eq_gains(nums);
+        } else if nums.is_empty() {
+            self.set_eq_preset(arg.trim().to_lowercase());
+        } else {
+            self.flash(
+                NoticeLevel::Warn,
+                "нужно 5 чисел в дБ: 60 Гц, 250 Гц, 1 кГц, 4 кГц, 12 кГц",
+            );
+        }
+    }
+
+    fn set_eq_preset(&mut self, name: String) {
+        if let Some(g) = sp_engine::eq::preset(&name) {
+            self.st.eq = sp_proto::EqInfo {
+                name: name.clone(),
+                gains: g.to_vec(),
+            };
+        }
+        self.req(Request::Eq {
+            preset: Some(name),
+            gains: None,
+        });
+    }
+
+    fn set_eq_gains(&mut self, gains: Vec<f32>) {
+        let gains: Vec<f32> = gains
+            .into_iter()
+            .map(|g| g.clamp(-sp_engine::eq::MAX_DB, sp_engine::eq::MAX_DB))
+            .collect();
+        self.st.eq = sp_proto::EqInfo {
+            name: "custom".into(),
+            gains: gains.clone(),
+        };
+        self.req(Request::Eq {
+            preset: None,
+            gains: Some(gains),
+        });
+    }
+
+    /// Клавиши на экране эквалайзера. `true` — обработано.
+    fn on_eq_key(&mut self, k: KeyEvent) -> bool {
+        let bands = sp_engine::eq::BANDS;
+        let mut gains = self.st.eq.gains.clone();
+        gains.resize(bands, 0.0);
+        let presets = sp_engine::eq::PRESETS;
+        let cur = presets.iter().position(|(n, _)| *n == self.st.eq.name);
+        match k.code {
+            KeyCode::Left if !k.modifiers.contains(KeyModifiers::SHIFT) => {
+                self.eq_band = self.eq_band.saturating_sub(1)
+            }
+            KeyCode::Right if !k.modifiers.contains(KeyModifiers::SHIFT) => {
+                self.eq_band = (self.eq_band + 1).min(bands - 1)
+            }
+            KeyCode::Up | KeyCode::Down => {
+                let d = if k.code == KeyCode::Up { 1.0 } else { -1.0 };
+                gains[self.eq_band] = (gains[self.eq_band] + d).round();
+                self.set_eq_gains(gains);
+            }
+            KeyCode::Tab => {
+                let next = cur.map_or(0, |i| (i + 1) % presets.len());
+                self.set_eq_preset(presets[next].0.to_string());
+            }
+            KeyCode::BackTab => {
+                let prev = cur.map_or(0, |i| (i + presets.len() - 1) % presets.len());
+                self.set_eq_preset(presets[prev].0.to_string());
+            }
+            _ => return false,
+        }
+        true
     }
 
     // ---------- клавиатура ----------
@@ -1177,6 +1747,24 @@ impl App {
         let shift = k.modifiers.contains(KeyModifiers::SHIFT);
         let empty = self.input.is_empty();
 
+        if self.viz.is_some() {
+            if let Some(a) = self.on_viz_key(k, ctrl) {
+                return a;
+            }
+        } else if ctrl && k.code == KeyCode::Char('v') {
+            self.toggle_viz();
+            return Action::None;
+        }
+        if empty
+            && !ctrl
+            && self.focus == Focus::List
+            && self.view().is_some_and(|v| v.kind == ViewKind::Eq)
+        {
+            if self.on_eq_key(k) {
+                return Action::None;
+            }
+        }
+
         if ctrl {
             match k.code {
                 KeyCode::Char('c') => {
@@ -1196,8 +1784,8 @@ impl App {
                 KeyCode::Char('s') => self.req(Request::Shuffle { on: None }),
                 KeyCode::Char('r') => self.req(Request::Repeat { mode: None }),
                 KeyCode::Char('t') => self.toggle_lyrics(),
-                KeyCode::Char('f') => self.req(Request::SeekBy { delta_ms: 10_000 }),
-                KeyCode::Char('b') => self.req(Request::SeekBy { delta_ms: -10_000 }),
+                KeyCode::Char('f') => self.seek_step(1),
+                KeyCode::Char('b') => self.seek_step(-1),
                 KeyCode::Char('u') => self.edit(Input::clear),
                 KeyCode::Char('w') => self.edit(Input::delete_word),
                 KeyCode::Char('a') => self.input.home(),
@@ -1212,11 +1800,19 @@ impl App {
         if shift {
             match k.code {
                 KeyCode::Left => {
-                    self.req(Request::SeekBy { delta_ms: -5_000 });
+                    self.seek_step(-1);
                     return Action::None;
                 }
                 KeyCode::Right => {
-                    self.req(Request::SeekBy { delta_ms: 5_000 });
+                    self.seek_step(1);
+                    return Action::None;
+                }
+                KeyCode::Up => {
+                    self.seek_line(-1);
+                    return Action::None;
+                }
+                KeyCode::Down => {
+                    self.seek_line(1);
                     return Action::None;
                 }
                 _ => {}
@@ -1277,7 +1873,10 @@ impl App {
 /// Главный цикл TUI.
 pub async fn run(client: Client, mut events: mpsc::UnboundedReceiver<Event>) -> Result<()> {
     client
-        .request(Request::Subscribe { spectrum: true })
+        .request(Request::Subscribe {
+            spectrum: true,
+            wave: false,
+        })
         .await?;
     let (tx, mut rx) = mpsc::unbounded_channel();
     let mut app = App::new(client.clone(), tx);
@@ -1286,7 +1885,10 @@ pub async fn run(client: Client, mut events: mpsc::UnboundedReceiver<Event>) -> 
         app.on_event(ev);
     }
 
-    let mut tui = Tui::new()?;
+    let mouse = std::env::var("SP_MOUSE")
+        .map(|v| v != "0")
+        .unwrap_or_else(|_| sp_engine::Config::load().map(|c| c.mouse).unwrap_or(true));
+    let mut tui = Tui::new(mouse)?;
     let mut keys = EventStream::new();
     let mut tick = tokio::time::interval(Duration::from_millis(100));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -1299,6 +1901,7 @@ pub async fn run(client: Client, mut events: mpsc::UnboundedReceiver<Event>) -> 
             let action = tokio::select! {
                 ev = keys.next() => match ev {
                     Some(Ok(TermEvent::Key(k))) => app.on_key(k),
+                    Some(Ok(TermEvent::Mouse(m))) => app.on_mouse(m),
                     Some(Ok(TermEvent::Paste(s))) => {
                         app.edit(|i| i.insert_str(&s));
                         Action::None

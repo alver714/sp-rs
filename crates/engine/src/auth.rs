@@ -50,6 +50,10 @@ pub const WEB_SCOPES: &[&str] = &[
     "user-read-private",
     "user-read-recently-played",
     "user-top-read",
+    // устройства и перенос музыки (/devices)
+    "user-read-playback-state",
+    "user-modify-playback-state",
+    "user-read-currently-playing",
 ];
 
 const TOKEN_URL: &str = "https://accounts.spotify.com/api/token";

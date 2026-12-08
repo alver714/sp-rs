@@ -61,6 +61,7 @@ async fn connection(engine: Arc<Engine>, stream: UnixStream) {
 
     let mut subscribed: Option<tokio::task::JoinHandle<()>> = None;
     let mut wants_spectrum = false;
+    let mut wants_wave = false;
     let mut lines = BufReader::new(rd).lines();
     while let Ok(Some(line)) = lines.next_line().await {
         let msg: ClientMsg = match serde_json::from_str(&line) {
@@ -70,16 +71,23 @@ async fn connection(engine: Arc<Engine>, stream: UnixStream) {
                 continue;
             }
         };
-        if let Request::Subscribe { spectrum } = msg.req {
+        if let Request::Subscribe { spectrum, wave } = msg.req {
             if let Some(h) = subscribed.take() {
                 h.abort();
             }
             if wants_spectrum {
                 engine.spectrum_subs.fetch_sub(1, Ordering::Relaxed);
             }
+            if wants_wave {
+                engine.wave_subs.fetch_sub(1, Ordering::Relaxed);
+            }
             wants_spectrum = spectrum;
+            wants_wave = wave;
             if spectrum {
                 engine.spectrum_subs.fetch_add(1, Ordering::Relaxed);
+            }
+            if wave {
+                engine.wave_subs.fetch_add(1, Ordering::Relaxed);
             }
             let mut rx = engine.events.subscribe();
             let tx = out_tx.clone();
@@ -94,6 +102,7 @@ async fn connection(engine: Arc<Engine>, stream: UnixStream) {
                 loop {
                     match rx.recv().await {
                         Ok(Event::Spectrum(_)) if !spectrum => {}
+                        Ok(Event::Wave(_)) if !wave => {}
                         Ok(ev) => send(&tx, &ServerMsg::Event { ev }),
                         Err(broadcast::error::RecvError::Lagged(_)) => {}
                         Err(broadcast::error::RecvError::Closed) => break,
@@ -122,6 +131,9 @@ async fn connection(engine: Arc<Engine>, stream: UnixStream) {
     }
     if wants_spectrum {
         engine.spectrum_subs.fetch_sub(1, Ordering::Relaxed);
+    }
+    if wants_wave {
+        engine.wave_subs.fetch_sub(1, Ordering::Relaxed);
     }
     drop(out_tx);
     let _ = writer.await;

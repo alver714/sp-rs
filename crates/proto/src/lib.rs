@@ -114,7 +114,46 @@ pub struct PlayerState {
     /// Ближайшие треки: сначала ручная очередь, потом контекст.
     pub up_next: Vec<Track>,
     pub up_next_total: usize,
+    /// Эквалайзер.
+    #[serde(default)]
+    pub eq: EqInfo,
+    /// Сколько голоса убрано для караоке, 0..=100 (0 — оригинал).
+    #[serde(default)]
+    pub vocal_cut: u8,
+    /// Управление перехвачено Spotify Connect: имя устройства-пульта (например, телефона).
+    #[serde(default)]
+    pub remote: Option<String>,
+    /// Имя, под которым демон виден в Spotify Connect (если Connect включён).
+    #[serde(default)]
+    pub device_name: Option<String>,
 }
+
+/// Устройство Spotify Connect (телефон, колонка, компьютер…).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Device {
+    pub id: String,
+    pub name: String,
+    /// Тип из Web API: Computer, Smartphone, Speaker, TV…
+    pub kind: String,
+    /// Сейчас играет на нём.
+    pub active: bool,
+    pub volume: Option<u8>,
+    /// Это сам демон sp.
+    pub this: bool,
+    /// Управлять через Web API нельзя.
+    pub restricted: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct EqInfo {
+    /// Имя пресета или «своё».
+    pub name: String,
+    /// Усиление полос в дБ, по порядку `EQ_BANDS_HZ`.
+    pub gains: Vec<f32>,
+}
+
+/// Центральные частоты полос эквалайзера.
+pub const EQ_BANDS_HZ: [u32; 5] = [60, 250, 1000, 4000, 12000];
 
 impl PlayerState {
     /// Текущая позиция с учётом прошедшего времени.
@@ -148,9 +187,12 @@ pub struct Lyrics {
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum Request {
     Status,
-    /// Подписаться на события. `spectrum` — присылать полосы спектра.
+    /// Подписаться на события. `spectrum` — присылать полосы спектра,
+    /// `wave` — форму волны (для осциллографа).
     Subscribe {
         spectrum: bool,
+        #[serde(default)]
+        wave: bool,
     },
     /// Играть URI: трек, альбом, плейлист, артист.
     Play {
@@ -212,6 +254,23 @@ pub enum Request {
     },
     Lyrics,
     /// Перечитать вход с диска (после `sp login`).
+    /// Эквалайзер: пресет по имени или свои усиления (дБ). Без аргументов — ничего не менять.
+    /// Караоке: убрать голос. `cut` — сколько убрать, 0..=100.
+    Vocals {
+        cut: u8,
+    },
+    Eq {
+        #[serde(default)]
+        preset: Option<String>,
+        #[serde(default)]
+        gains: Option<Vec<f32>>,
+    },
+    /// Устройства Spotify Connect.
+    Devices,
+    /// Перенести музыку на устройство.
+    Transfer {
+        device_id: String,
+    },
     Reload,
     Shutdown,
 }
@@ -225,6 +284,7 @@ pub enum Response {
     Tracks { title: String, tracks: Vec<Track> },
     Collections(Vec<Collection>),
     Lyrics(Option<Lyrics>),
+    Devices(Vec<Device>),
     Liked(bool),
     Error(String),
 }
@@ -242,6 +302,8 @@ pub enum Event {
     State(Box<PlayerState>),
     /// Полосы спектра 0..=255.
     Spectrum(Vec<u8>),
+    /// Форма волны: последние сэмплы, −127..=127.
+    Wave(Vec<i8>),
     /// Начал играть новый трек (для лога в истории).
     TrackStarted(Track),
     Notice {

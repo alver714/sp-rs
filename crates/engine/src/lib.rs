@@ -3,11 +3,13 @@
 pub mod auth;
 pub mod config;
 pub mod engine;
+pub mod eq;
 pub mod lyrics;
 pub mod meta;
 pub mod queue;
 pub mod server;
 pub mod spectrum;
+pub mod vocal;
 pub mod webapi;
 
 use anyhow::{Context, Result};

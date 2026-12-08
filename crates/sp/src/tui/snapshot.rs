@@ -14,6 +14,7 @@ use sp_proto::{
 };
 
 use super::cover::Cover;
+use super::viz::{Viz, VizMode};
 use super::{App, Focus, LIKED_TITLE, LIKED_URI, ListView, LyricsState, RightPane, ViewKind, view};
 
 fn track(name: &str, artist: &str, album: &str, dur: u32) -> Track {
@@ -103,6 +104,7 @@ async fn app() -> App {
         context: Some(LIKED_TITLE.into()),
         up_next: liked().into_iter().skip(1).take(12).collect(),
         up_next_total: 212,
+        ..Default::default()
     };
     app.spectrum = spectrum();
     app.liked = Some(liked());
@@ -279,13 +281,13 @@ async fn snapshot() {
         Some(Lyrics {
             track_uri: "spotify:track:teardrop".into(),
             synced: [
-                (130, "Love, love is a verb"),
-                (138, "Love is a doing word"),
-                (146, "Fearless on my breath"),
-                (154, "Gentle impulsion"),
-                (160, "Shakes me, makes me lighter"),
-                (168, "Fearless on my breath"),
-                (176, "Teardrop on the fire"),
+                (130, "Свет в окне горит до утра"),
+                (138, "Мы идём по мокрому асфальту"),
+                (146, "Город шепчет нам вслед"),
+                (154, "И гаснут фонари"),
+                (160, "Ветер тянет нас к реке"),
+                (168, "Город шепчет нам вслед"),
+                (176, "Тишина за поворотом"),
             ]
             .iter()
             .map(|(s, t)| LyricLine {
@@ -299,7 +301,7 @@ async fn snapshot() {
     let b = render(&mut a, 140, 40);
     let t = text(&b);
     assert!(
-        t.contains("Shakes me, makes me lighter") && t.contains("Текст"),
+        t.contains("Ветер тянет нас к реке") && t.contains("Текст"),
         "{t}"
     );
     shots.push(("Текст песни справа (^T)".into(), b));
@@ -350,7 +352,335 @@ async fn snapshot() {
     assert!(text(&b).contains("Навигация"));
     shots.push(("Справка /help".into(), b));
 
+    // эквалайзер
+    let mut a = app().await;
+    a.st.eq = sp_proto::EqInfo {
+        name: "bass".into(),
+        gains: vec![6.0, 3.0, 0.0, 0.0, 0.0],
+    };
+    a.stack.push(ListView::new("Эквалайзер", ViewKind::Eq));
+    a.eq_band = 1;
+    let b = render(&mut a, 140, 40);
+    let t = text(&b);
+    assert!(
+        t.contains("60 Гц") && t.contains("12 кГц") && t.contains("+6 дБ") && t.contains("bass"),
+        "{t}"
+    );
+    assert!(t.contains("EQ"), "индикатор в плеере: {t}");
+    println!("{t}");
+    shots.push(("Эквалайзер (/eq), пресет bass".into(), b));
+
+    // управление с телефона
+    let mut a = app().await;
+    a.st.remote = Some("iPhone Саши".into());
+    a.st.context = Some("Spotify Connect · iPhone Саши".into());
+    a.st.up_next.clear();
+    a.st.up_next_total = 0;
+    let b = render(&mut a, 140, 40);
+    let t = text(&b);
+    assert!(
+        t.contains("Spotify Connect · iPhone") && t.contains("очередью управляет"),
+        "{t}"
+    );
+    shots.push(("Spotify Connect: управляет телефон".into(), b));
+
+    // устройства
+    let mut a = app().await;
+    let mut v = ListView::new("Устройства", ViewKind::Devices);
+    v.devices = vec![
+        sp_proto::Device {
+            id: "1".into(),
+            name: "iPhone Саши".into(),
+            kind: "Smartphone".into(),
+            active: true,
+            volume: Some(60),
+            this: false,
+            restricted: false,
+        },
+        sp_proto::Device {
+            id: "2".into(),
+            name: "sp · MacBook Pro".into(),
+            kind: "Computer".into(),
+            active: false,
+            volume: Some(70),
+            this: true,
+            restricted: false,
+        },
+        sp_proto::Device {
+            id: "3".into(),
+            name: "Гостиная".into(),
+            kind: "Speaker".into(),
+            active: false,
+            volume: Some(35),
+            this: false,
+            restricted: false,
+        },
+        sp_proto::Device {
+            id: "4".into(),
+            name: "Samsung TV".into(),
+            kind: "TV".into(),
+            active: false,
+            volume: None,
+            this: false,
+            restricted: true,
+        },
+    ];
+    v.sel = 2;
+    a.stack.push(v);
+    let b = render(&mut a, 140, 40);
+    let t = text(&b);
+    assert!(
+        t.contains("Устройства · 4")
+            && t.contains("телефон")
+            && t.contains("▶ играет")
+            && t.contains("это sp"),
+        "{t}"
+    );
+    assert!(t.contains("перенести музыку сюда"), "{t}");
+    println!("{t}");
+    shots.push(("Устройства (/devices)".into(), b));
+
+    // визуализатор, все режимы
+    let wave: Vec<i8> = (0..512)
+        .map(|i| {
+            let x = i as f32;
+            ((x * 0.09).sin() * 70.0 + (x * 0.31).sin() * 25.0 + (x * 0.023).sin() * 20.0) as i8
+        })
+        .collect();
+    for mode in super::viz::MODES {
+        let mut a = app().await;
+        let mut v = Viz::new(mode);
+        v.on_wave(wave.clone());
+        for k in 0..120 {
+            let frame: Vec<u8> = spectrum()
+                .iter()
+                .enumerate()
+                .map(|(i, b)| {
+                    let wob = ((k as f32 * 0.25 + i as f32 * 0.4).sin() * 0.5 + 0.5) * 0.6 + 0.4;
+                    (*b as f32 * wob) as u8
+                })
+                .collect();
+            v.on_spectrum(&frame);
+        }
+        a.viz = Some(v);
+        a.lyrics = LyricsState::Ready(
+            "spotify:track:teardrop".into(),
+            Some(Lyrics {
+                track_uri: "spotify:track:teardrop".into(),
+                synced: vec![
+                    LyricLine {
+                        ms: 152_000,
+                        text: "Свет в окне горит до утра".into(),
+                    },
+                    LyricLine {
+                        ms: 158_000,
+                        text: "Мы идём по мокрому асфальту".into(),
+                    },
+                    LyricLine {
+                        ms: 164_000,
+                        text: "Город шепчет нам вслед".into(),
+                    },
+                    LyricLine {
+                        ms: 170_000,
+                        text: "И гаснут фонари".into(),
+                    },
+                ],
+                plain: None,
+            }),
+        );
+        // в частицах обложка «взрывается» на ударе
+        if let Some(v) = a.viz.as_mut() {
+            v.kick = if mode == VizMode::Particles { 0.5 } else { 0.0 };
+        }
+        let b = render(&mut a, 120, 36);
+        let b = if matches!(mode, VizMode::Stars | VizMode::Particles) {
+            render(&mut a, 120, 36)
+        } else {
+            b
+        };
+        let t = text(&b);
+        assert!(t.contains(mode.title()) && t.contains("esc"), "{t}");
+        if mode == VizMode::Karaoke {
+            // голос убран — видно в углу
+            a.st.vocal_cut = 100;
+            let b2 = render(&mut a, 120, 36);
+            assert!(text(&b2).contains("голос убран"), "{}", text(&b2));
+            // строка 158 с → 164 с, сейчас 161 с: она крупно и наполовину залита, соседние мелко
+            assert!(
+                t.contains("Свет в окне горит до утра") && t.contains("Город шепчет нам вслед"),
+                "{t}"
+            );
+            let quads = t.chars().filter(|c| "▘▝▖▗▀▄▌▐▛▜▙▟▞▚█".contains(*c)).count();
+            assert!(
+                quads > 100 || super::bigtext::BigFont::load().is_none(),
+                "крупный текст не нарисован: {t}"
+            );
+        }
+        if mode == VizMode::Stars {
+            assert!(
+                t.chars().any(|c| ('\u{2801}'..='\u{28ff}').contains(&c)),
+                "нет звёзд: {t}"
+            );
+        }
+        if mode == VizMode::Cover {
+            assert!(
+                t.contains("Мы идём по мокрому асфальту") && a.layout.big_cover.is_some(),
+                "{t}"
+            );
+        }
+        if mode == VizMode::Scope {
+            assert!(
+                t.chars().any(|c| ('\u{2801}'..='\u{28ff}').contains(&c)),
+                "нет точек Брайля: {t}"
+            );
+        }
+        shots.push((format!("Визуализатор · {}", mode.title()), b));
+    }
+
     if let Ok(path) = std::env::var("SP_SNAPSHOT_OUT") {
         std::fs::write(path, html(&shots)).unwrap();
+    }
+}
+
+// ---------- перемотка: что уходит демону ----------
+
+mod seek {
+    use std::time::Duration;
+
+    use ratatui::crossterm::event::{
+        KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+    };
+    use sp_proto::{ClientMsg, LyricLine, Lyrics, Request};
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    use tokio::net::UnixStream;
+
+    use super::super::{App, LyricsState, parse_seek_arg, seek_step_ms};
+    use super::{render, track};
+
+    /// Приложение с треком на паузе (позиция не уплывает) и «демоном» на другом конце сокета.
+    async fn app_with_daemon() -> (App, tokio::io::Lines<BufReader<UnixStream>>) {
+        let (a, b) = UnixStream::pair().unwrap();
+        let (client, _ev) = sp_proto::client::Client::from_stream(a);
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = App::new(client, tx);
+        app.st.track = Some(track("Song", "Artist", "Album", 300_000));
+        app.st.position_ms = 100_000;
+        app.st.playing = false;
+        (app, BufReader::new(b).lines())
+    }
+
+    async fn next_req(lines: &mut tokio::io::Lines<BufReader<UnixStream>>) -> Option<Request> {
+        let read = tokio::time::timeout(Duration::from_millis(500), lines.next_line()).await;
+        let line = read.ok()?.ok()??;
+        Some(serde_json::from_str::<ClientMsg>(&line).ok()?.req)
+    }
+
+    fn shift(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::SHIFT)
+    }
+
+    #[test]
+    fn steps_and_args() {
+        assert_eq!(seek_step_ms(0), 5_000);
+        assert_eq!(seek_step_ms(4), 10_000);
+        assert_eq!(seek_step_ms(20), 60_000);
+        assert_eq!(parse_seek_arg("1:23", 0, 300_000), Some(83_000));
+        assert_eq!(parse_seek_arg("+30", 100_000, 300_000), Some(130_000));
+        assert_eq!(parse_seek_arg("-1:00", 30_000, 300_000), Some(0));
+        assert_eq!(parse_seek_arg("50%", 0, 300_000), Some(150_000));
+        assert_eq!(parse_seek_arg("999", 0, 300_000), Some(299_500));
+        assert_eq!(parse_seek_arg("abc", 0, 300_000), None);
+    }
+
+    #[tokio::test]
+    async fn held_key_accelerates_and_sends_one_request() {
+        let (mut app, mut lines) = app_with_daemon().await;
+        // держим ⇧→: 5 + 5 + 5 + 10 + 10 = 35 с
+        for _ in 0..5 {
+            app.on_key(shift(KeyCode::Right));
+        }
+        assert_eq!(app.display_pos(), 135_000);
+        assert!(
+            next_req(&mut lines).await.is_none(),
+            "пока держим — запросов нет"
+        );
+        tokio::time::sleep(Duration::from_millis(320)).await;
+        app.prepare();
+        assert!(matches!(
+            next_req(&mut lines).await,
+            Some(Request::Seek { ms: 135_000 })
+        ));
+        assert!(app.seek.is_none());
+    }
+
+    #[tokio::test]
+    async fn lyric_line_jumps() {
+        let (mut app, mut lines) = app_with_daemon().await;
+        app.lyrics = LyricsState::Ready(
+            "spotify:track:song".into(),
+            Some(Lyrics {
+                track_uri: "spotify:track:song".into(),
+                synced: [90_000, 99_000, 110_000, 120_000]
+                    .iter()
+                    .map(|&ms| LyricLine {
+                        ms,
+                        text: format!("строка {ms}"),
+                    })
+                    .collect(),
+                plain: None,
+            }),
+        );
+        app.on_key(shift(KeyCode::Down)); // со 100 с на строку 110 с (чуть раньше)
+        assert_eq!(app.display_pos(), 109_750);
+        app.on_key(shift(KeyCode::Down)); // ещё строка вперёд — от новой позиции
+        assert_eq!(app.display_pos(), 119_750);
+        app.on_key(shift(KeyCode::Up));
+        assert_eq!(app.display_pos(), 109_750);
+        tokio::time::sleep(Duration::from_millis(320)).await;
+        app.prepare();
+        assert!(matches!(
+            next_req(&mut lines).await,
+            Some(Request::Seek { ms: 109_750 })
+        ));
+    }
+
+    #[tokio::test]
+    async fn mouse_click_and_drag_on_progress() {
+        let (mut app, mut lines) = app_with_daemon().await;
+        render(&mut app, 120, 36);
+        let (x, y, w) = app.layout.progress.expect("полоса прогресса нарисована");
+        let at = |frac: f64| x + ((w - 1) as f64 * frac).round() as u16;
+        let ev = |kind, col| MouseEvent {
+            kind,
+            column: col,
+            row: y,
+            modifiers: KeyModifiers::NONE,
+        };
+        app.on_mouse(ev(MouseEventKind::Down(MouseButton::Left), at(0.5)));
+        app.on_mouse(ev(MouseEventKind::Drag(MouseButton::Left), at(0.75)));
+        assert!(
+            next_req(&mut lines).await.is_none(),
+            "пока тянем — запросов нет"
+        );
+        let target = app.display_pos();
+        assert!((target as i64 - 225_000).abs() < 3_000, "{target}");
+        app.on_mouse(ev(MouseEventKind::Up(MouseButton::Left), at(0.75)));
+        match next_req(&mut lines).await {
+            Some(Request::Seek { ms }) => assert_eq!(ms, target),
+            other => panic!("ждали Seek, пришло {other:?}"),
+        }
+        // колёсико над плеером — перемотка
+        let (px, py) = (
+            app.layout.player.unwrap().x + 2,
+            app.layout.player.unwrap().y + 1,
+        );
+        let wheel = MouseEvent {
+            kind: MouseEventKind::ScrollUp,
+            column: px,
+            row: py,
+            modifiers: KeyModifiers::NONE,
+        };
+        app.on_mouse(wheel);
+        assert_eq!(app.display_pos(), target + 5_000);
     }
 }

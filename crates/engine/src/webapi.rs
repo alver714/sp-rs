@@ -51,18 +51,30 @@ impl WebApi {
         url: &str,
         query: &[(&str, String)],
     ) -> Result<reqwest::Response> {
+        self.call_with(method, url, query, None).await
+    }
+
+    async fn call_with(
+        &self,
+        method: Method,
+        url: &str,
+        query: &[(&str, String)],
+        body: Option<&serde_json::Value>,
+    ) -> Result<reqwest::Response> {
         let mut refreshed = false;
         let mut throttled = false;
         loop {
             let bearer = self.bearer(false).await?;
-            let resp = self
+            let mut req = self
                 .http
                 .request(method.clone(), url)
                 .bearer_auth(&bearer)
-                .query(query)
-                .header("content-length", "0")
-                .send()
-                .await?;
+                .query(query);
+            req = match body {
+                Some(b) => req.json(b),
+                None => req.header("content-length", "0"),
+            };
+            let resp = req.send().await?;
             match resp.status() {
                 StatusCode::UNAUTHORIZED if !refreshed => {
                     refreshed = true;
@@ -86,6 +98,17 @@ impl WebApi {
                         .ok()
                         .and_then(|v| v["error"]["message"].as_str().map(String::from))
                         .unwrap_or(body);
+                    let lower = msg.to_lowercase();
+                    if matches!(s, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN)
+                        && (lower.contains("scope") || lower.contains("permission"))
+                    {
+                        bail!("у входа нет прав на это действие — войди заново: sp login --web");
+                    }
+                    if s == StatusCode::NOT_FOUND && lower.contains("device") {
+                        bail!(
+                            "устройство не найдено — возможно, оно уснуло; открой на нём Spotify"
+                        );
+                    }
                     bail!("Web API {s}: {msg}");
                 }
             }
@@ -256,6 +279,62 @@ impl WebApi {
             })
             .collect();
         Ok((full.name, tracks))
+    }
+
+    pub async fn devices(&self) -> Result<Vec<sp_proto::Device>> {
+        #[derive(Deserialize)]
+        struct D {
+            id: Option<String>,
+            name: String,
+            #[serde(rename = "type")]
+            kind: String,
+            #[serde(default)]
+            is_active: bool,
+            #[serde(default)]
+            is_restricted: bool,
+            #[serde(default)]
+            volume_percent: Option<u8>,
+        }
+        #[derive(Deserialize)]
+        struct Resp {
+            devices: Vec<D>,
+        }
+        let r: Resp = self.get("/me/player/devices", &[]).await?;
+        Ok(r.devices
+            .into_iter()
+            .filter_map(|d| {
+                Some(sp_proto::Device {
+                    id: d.id?,
+                    name: d.name,
+                    kind: d.kind,
+                    active: d.is_active,
+                    volume: d.volume_percent,
+                    this: false,
+                    restricted: d.is_restricted,
+                })
+            })
+            .collect())
+    }
+
+    /// Переносит текущее воспроизведение аккаунта на устройство.
+    pub async fn transfer(&self, device_id: &str, play: bool) -> Result<()> {
+        let body = serde_json::json!({ "device_ids": [device_id], "play": play });
+        self.call_with(Method::PUT, &format!("{API}/me/player"), &[], Some(&body))
+            .await?;
+        Ok(())
+    }
+
+    /// Запускает список треков на устройстве с позиции `position_ms` первого трека.
+    pub async fn play_on(&self, device_id: &str, uris: &[String], position_ms: u32) -> Result<()> {
+        let body = serde_json::json!({ "uris": uris, "position_ms": position_ms });
+        self.call_with(
+            Method::PUT,
+            &format!("{API}/me/player/play"),
+            &[("device_id", device_id.to_string())],
+            Some(&body),
+        )
+        .await?;
+        Ok(())
     }
 
     pub async fn set_saved(&self, uri: &str, saved: bool) -> Result<()> {

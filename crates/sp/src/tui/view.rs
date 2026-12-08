@@ -92,6 +92,9 @@ fn panel(th: &Theme, title: Vec<Span<'static>>, focused: bool) -> Block<'static>
 }
 
 pub fn draw(f: &mut Frame, app: &mut App) {
+    if app.viz.is_some() {
+        return super::viz::draw(f, app);
+    }
     let area = f.area();
     let bar_h = if area.height >= 24 { 7 } else { 5 };
     let [main, bar, input, footer] = Layout::vertical([
@@ -122,6 +125,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
 
     let buf = f.buffer_mut();
     if show_library {
+        app.layout.library = Some(parts[i]);
         draw_library(buf, parts[i], app);
         i += 1;
     }
@@ -133,6 +137,11 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     } else {
         app.layout.big_cover = None;
     }
+    if !show_library {
+        app.layout.library = None;
+    }
+    app.layout.player = Some(bar);
+    app.layout.progress = None;
     draw_bar(buf, bar, app, !show_right);
     let cursor = draw_input(buf, input, app);
     draw_footer(buf, footer, app);
@@ -197,6 +206,7 @@ fn draw_library(buf: &mut Buffer, rect: Rect, app: &mut App) {
                         app.st.up_next_total.to_string(),
                         None,
                     ),
+                    LibItem::Devices => ("⇆", "Устройства".into(), String::new(), None),
                     LibItem::Playlist(i) => {
                         let p = app.playlists.as_ref().and_then(|p| p.get(*i));
                         (
@@ -209,6 +219,7 @@ fn draw_library(buf: &mut Buffer, rect: Rect, app: &mut App) {
                 };
                 let is_open = match item {
                     LibItem::Queue => open_queue,
+                    LibItem::Devices => app.view().is_some_and(|v| v.kind == ViewKind::Devices),
                     _ => uri.is_some() && uri == open_uri,
                 };
                 let marker = if selected && focused {
@@ -290,6 +301,7 @@ fn draw_center(buf: &mut Buffer, rect: Rect, app: &mut App) {
             ViewKind::Tracks => Some(v.tracks.len()),
             ViewKind::Collections => Some(v.colls.len()),
             ViewKind::Queue => Some(app.st.up_next_total),
+            ViewKind::Devices => Some(v.devices.len()),
             _ => None,
         };
         if v.loading {
@@ -321,6 +333,7 @@ fn draw_center(buf: &mut Buffer, rect: Rect, app: &mut App) {
     };
     match kind {
         Some(ViewKind::Lyrics) => return draw_lyrics(buf, inner, app, true),
+        Some(ViewKind::Eq) => return draw_eq(buf, inner, app),
         Some(ViewKind::Help) => {
             Paragraph::new(help_lines(&th)).render(inner, buf);
             return;
@@ -552,6 +565,50 @@ fn item_line(
             Span::styled("играть ", name_style(false)),
             Span::styled(uri.clone(), Style::new().fg(th.dim())),
         ]),
+        Item::Device(i) => {
+            let Some(d) = app.view().and_then(|v| v.devices.get(*i)) else {
+                return Line::default();
+            };
+            let kind = match d.kind.to_lowercase().as_str() {
+                "computer" => "компьютер",
+                "smartphone" => "телефон",
+                "tablet" => "планшет",
+                "speaker" => "колонка",
+                "tv" => "телевизор",
+                "avr" => "ресивер",
+                "stb" => "приставка",
+                "gameconsole" => "консоль",
+                "audiodongle" | "castaudio" | "castvideo" => "cast",
+                "automobile" => "машина",
+                "smartwatch" => "часы",
+                _ => "устройство",
+            };
+            let mut tags = vec![];
+            if d.active {
+                tags.push(Span::styled("▶ играет  ", Style::new().fg(th.accent())));
+            }
+            if d.this {
+                tags.push(Span::styled("это sp  ", Style::new().fg(th.accent_soft())));
+            }
+            if d.restricted {
+                tags.push(Span::styled(
+                    "без управления  ",
+                    Style::new().fg(th.faint()),
+                ));
+            }
+            let vol = d.volume.map(|v| format!("vol {v:>3}%")).unwrap_or_default();
+            let tags_w: usize = tags.iter().map(|s| s.width()).sum();
+            let name_w = width.saturating_sub(3 + 12 + tags_w + 10);
+            let mut spans = vec![
+                marker(d.active),
+                Span::styled(format!("{kind:<11} "), Style::new().fg(th.faint())),
+                Span::styled(pad(&d.name, name_w), name_style(d.active)),
+                Span::raw(" "),
+            ];
+            spans.extend(tags);
+            spans.push(Span::styled(vol, Style::new().fg(th.faint())));
+            Line::from(spans)
+        }
         Item::Cmd(_) | Item::Lib(_) => Line::default(),
     }
 }
@@ -663,10 +720,11 @@ fn draw_right(buf: &mut Buffer, rect: Rect, app: &mut App) {
                 lines.push(Line::from(spans));
             }
             if lines.is_empty() {
-                lines.push(Line::from(Span::styled(
-                    " очередь пуста",
-                    Style::new().fg(th.faint()),
-                )));
+                let msg = match &app.st.remote {
+                    Some(who) => format!(" очередью управляет {who}"),
+                    None => " очередь пуста".to_string(),
+                };
+                lines.push(Line::from(Span::styled(msg, Style::new().fg(th.faint()))));
             }
             Paragraph::new(lines).render(body, buf);
         }
@@ -929,13 +987,18 @@ fn draw_bar(buf: &mut Buffer, rect: Rect, app: &mut App, with_cover: bool) {
         Line::from(l1).render(row(content, 1, 1), buf);
         draw_spectrum(buf, row(content, 2, content.height - 3), app);
     }
-    draw_progress(buf, row(content, content.height - 1, 1), app, t);
+    let geom = draw_progress(buf, row(content, content.height - 1, 1), app, t);
+    app.layout.progress = geom;
 }
 
 fn icon_spans(th: &Theme, st: &PlayerState) -> Vec<Span<'static>> {
     let on = Style::new().fg(th.accent());
     let off = Style::new().fg(th.faint());
+    let eq_on = st.eq.gains.iter().any(|g| g.abs() > 0.01);
     let mut v = vec![
+        Span::styled(if st.vocal_cut > 0 { "VOX " } else { "" }, on),
+        Span::styled("EQ", if eq_on { on } else { off }),
+        Span::raw(" "),
         Span::styled("⇄", if st.shuffle { on } else { off }),
         Span::raw(" "),
     ];
@@ -998,10 +1061,12 @@ fn draw_spectrum(buf: &mut Buffer, rect: Rect, app: &App) {
     }
 }
 
-fn draw_progress(buf: &mut Buffer, rect: Rect, app: &App, t: &Track) {
+/// Рисует строку прогресса и возвращает геометрию полосы (x, y, ширина) для мыши.
+fn draw_progress(buf: &mut Buffer, rect: Rect, app: &App, t: &Track) -> Option<(u16, u16, u16)> {
     let th = &app.theme;
     let st = &app.st;
-    let pos = st.position_now();
+    let pos = app.display_pos();
+    let seeking = app.seek.is_some();
     let dur = t.duration_ms.max(1);
     let icon = if st.loading {
         Span::styled(spinner(app), Style::new().fg(th.dim()))
@@ -1010,10 +1075,16 @@ fn draw_progress(buf: &mut Buffer, rect: Rect, app: &App, t: &Track) {
     } else {
         Span::styled("❚❚", Style::new().fg(th.dim()))
     };
+    // пока перематываем — время акцентом
+    let time_style = if seeking {
+        Style::new().fg(th.accent()).add_modifier(Modifier::BOLD)
+    } else {
+        Style::new()
+    };
     let left = vec![
         icon,
         Span::raw(" "),
-        Span::raw(fmt_time(pos)),
+        Span::styled(fmt_time(pos), time_style),
         Span::raw(" "),
     ];
     let right = vec![
@@ -1035,7 +1106,10 @@ fn draw_progress(buf: &mut Buffer, rect: Rect, app: &App, t: &Track) {
             "━".repeat(filled),
             Style::new().fg(th.accent()),
         ));
-        spans.push(Span::styled("●", Style::new().fg(th.accent_hi())));
+        spans.push(Span::styled(
+            if seeking { "◆" } else { "●" },
+            Style::new().fg(th.accent_hi()),
+        ));
         spans.push(Span::styled(
             "─".repeat(bar_w - filled - 1),
             Style::new().fg(th.faint()),
@@ -1043,6 +1117,7 @@ fn draw_progress(buf: &mut Buffer, rect: Rect, app: &App, t: &Track) {
     }
     spans.extend(right);
     Line::from(spans).render(rect, buf);
+    (bar_w > 1).then_some((rect.x + lw as u16, rect.y, bar_w as u16))
 }
 
 // ---------- ввод, команды, подсказки ----------
@@ -1160,6 +1235,21 @@ fn draw_footer(buf: &mut Buffer, rect: Rect, app: &App) {
                 ("→", "открыть"),
                 ("esc", "назад"),
             ]
+        } else if app.view().is_some_and(|v| v.kind == ViewKind::Devices)
+            && app.focus == Focus::List
+        {
+            &[
+                ("↑↓", "выбор"),
+                ("enter", "перенести музыку сюда"),
+                ("esc", "назад"),
+            ]
+        } else if app.view().is_some_and(|v| v.kind == ViewKind::Eq) && app.focus == Focus::List {
+            &[
+                ("← →", "полоса"),
+                ("↑ ↓", "усиление"),
+                ("tab", "пресет"),
+                ("esc", "назад"),
+            ]
         } else if app.focus == Focus::Library {
             &[
                 ("↑↓", "выбор"),
@@ -1174,7 +1264,7 @@ fn draw_footer(buf: &mut Buffer, rect: Rect, app: &App) {
                 ("enter", "играть"),
                 ("tab", "в очередь"),
                 ("← →", "назад/открыть"),
-                ("⇧← →", "перемотка"),
+                ("⇧←→ ⇧↑↓", "перемотка"),
                 ("^N ^P", "трек"),
                 ("+ −", "громкость"),
                 ("^T", "текст"),
@@ -1234,11 +1324,19 @@ pub fn help_lines(th: &Theme) -> Vec<Line<'static>> {
     let mut v = vec![
         head("Плеер"),
         key("␣", "пауза / продолжить (когда строка пуста)"),
-        key("⇧← ⇧→", "перемотка ±5 с · ^B ^F ±10 с"),
+        key("⇧← ⇧→", "перемотка; держи — шаг растёт 5 → 60 с"),
+        key("⇧↑ ⇧↓", "по строкам текста (без текста — ±30 с)"),
+        key(
+            "мышь",
+            "клик и перетаскивание по прогрессу, колёсико над плеером",
+        ),
+        key("/seek", "1:23 · +30 · -10 · 50%"),
         key("+ −", "громкость"),
         key("^N ^P", "следующий / предыдущий трек"),
         key("^L ^S ^R", "лайк · перемешивание · повтор"),
         key("^T", "текст песни"),
+        key("^V", "визуализатор: tab или 1–7 — режим, 7 — караоке"),
+        key("v  ↑↓", "в караоке: убрать голос / сколько оставить"),
         head("Навигация"),
         key("↑ ↓  PgUp PgDn", "выбор"),
         key("enter", "играть трек / открыть альбом, плейлист"),
@@ -1256,4 +1354,117 @@ pub fn help_lines(th: &Theme) -> Vec<Line<'static>> {
             .map(|c| key(&format!("/{} {}", c.name, c.args), c.help)),
     );
     v
+}
+
+// ---------- эквалайзер ----------
+
+fn draw_eq(buf: &mut Buffer, area: Rect, app: &App) {
+    use sp_proto::EQ_BANDS_HZ;
+    let th = &app.theme;
+    let eq = &app.st.eq;
+    let max_db = sp_engine::eq::MAX_DB;
+    let mut gains = eq.gains.clone();
+    gains.resize(EQ_BANDS_HZ.len(), 0.0);
+
+    // пресеты строкой сверху
+    let mut spans = vec![Span::styled(" пресет ", Style::new().fg(th.faint()))];
+    for (name, _) in sp_engine::eq::PRESETS {
+        let style = if *name == eq.name {
+            Style::new().fg(th.accent()).add_modifier(Modifier::BOLD)
+        } else {
+            Style::new().fg(th.dim())
+        };
+        spans.push(Span::styled(format!("{name}  "), style));
+    }
+    if eq.name == "custom" {
+        spans.push(Span::styled(
+            "своё",
+            Style::new().fg(th.accent()).add_modifier(Modifier::BOLD),
+        ));
+    }
+    Paragraph::new(Line::from(spans))
+        .wrap(ratatui::widgets::Wrap { trim: true })
+        .render(row(area, 0, 2), buf);
+
+    if area.height < 10 {
+        return;
+    }
+    let top = area.y + 3;
+    let track_h = (area.height - 7).min(25);
+    let mid = top + track_h / 2;
+    let scale_w = 6u16;
+    let col_w = ((area.width.saturating_sub(scale_w + 2)) / EQ_BANDS_HZ.len() as u16).max(6);
+    let half = (track_h / 2).max(1) as f32;
+
+    // шкала
+    for (label, y) in [
+        (format!("+{max_db:.0}"), top),
+        ("0".to_string(), mid),
+        (format!("-{max_db:.0}"), top + track_h - 1),
+    ] {
+        Line::from(Span::styled(
+            format!("{label:>4} "),
+            Style::new().fg(th.faint()),
+        ))
+        .render(Rect::new(area.x, y, scale_w, 1), buf);
+    }
+
+    for (i, hz) in EQ_BANDS_HZ.iter().enumerate() {
+        let selected = i == app.eq_band;
+        let cx = area.x + scale_w + i as u16 * col_w + col_w / 2;
+        let g = gains[i];
+        let level = (g / max_db * half).round() as i32; // строк от нуля
+        let fill = if selected {
+            th.accent()
+        } else {
+            th.accent_soft()
+        };
+        for y in top..top + track_h {
+            let dy = mid as i32 - y as i32; // >0 — выше нуля
+            let filled = level > 0 && dy > 0 && dy <= level || level < 0 && dy < 0 && dy >= level;
+            if filled {
+                for x in cx.saturating_sub(1)..=cx + 1 {
+                    set_cell(buf, x, y, "█", Style::new().fg(fill));
+                }
+            } else {
+                let sym = if y == mid { "┼" } else { "│" };
+                set_cell(buf, cx, y, sym, Style::new().fg(th.faint()));
+            }
+        }
+        let knob_y = (mid as i32 - level).clamp(top as i32, (top + track_h - 1) as i32) as u16;
+        let knob = Style::new()
+            .fg(if selected {
+                th.accent_hi()
+            } else {
+                th.accent()
+            })
+            .add_modifier(Modifier::BOLD);
+        set_cell(buf, cx, knob_y, if selected { "◆" } else { "●" }, knob);
+
+        let label = if *hz >= 1000 {
+            format!("{} кГц", hz / 1000)
+        } else {
+            format!("{hz} Гц")
+        };
+        let value = format!("{g:+.0} дБ");
+        let style = if selected {
+            Style::new().fg(th.accent()).add_modifier(Modifier::BOLD)
+        } else {
+            Style::new().fg(th.dim())
+        };
+        for (text, y, st) in [
+            (label, top + track_h + 1, style),
+            (value, top + track_h + 2, Style::new().fg(th.faint())),
+        ] {
+            let w = text.width() as u16;
+            let x = cx.saturating_sub(w / 2);
+            Line::from(Span::styled(text, st)).render(Rect::new(x, y, w.min(col_w), 1), buf);
+        }
+    }
+}
+
+fn set_cell(buf: &mut Buffer, x: u16, y: u16, sym: &str, style: Style) {
+    if let Some(c) = buf.cell_mut((x, y)) {
+        c.set_symbol(sym).set_style(style);
+    }
 }

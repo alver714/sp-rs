@@ -27,6 +27,7 @@ librespot-core = "0.8"
 librespot-playback = "0.8"
 librespot-oauth = "0.8"
 librespot-metadata = "0.8"
+librespot-connect = "0.8"
 rustfft = "6"
 sha2 = "0.10"
 base64 = "0.22"
@@ -37,6 +38,7 @@ crossterm = { version = "0.29", features = ["event-stream"] }
 clap = { version = "4", features = ["derive"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 unicode-width = "0.2"
+ab_glyph = "0.2"
 
 [profile.release]
 lto = "thin"

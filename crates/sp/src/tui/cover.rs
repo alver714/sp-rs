@@ -35,6 +35,12 @@ impl Cover {
         })
     }
 
+    /// Пиксель обложки: `x` в 0..cols, `y` в 0..rows*2.
+    pub fn pixel(&self, x: u16, y: u16) -> Rgb {
+        self.px[(y as usize).min(self.rows as usize * 2 - 1) * self.cols as usize
+            + (x as usize).min(self.cols as usize - 1)]
+    }
+
     pub fn render(&self, area: Rect, buf: &mut Buffer, theme: &Theme) {
         for y in 0..self.rows.min(area.height) {
             for x in 0..self.cols.min(area.width) {

@@ -17,6 +17,16 @@ pub struct Config {
     pub audio_cache_mb: u64,
     /// Стартовая громкость 0..=100.
     pub volume: u8,
+    /// Быть устройством Spotify Connect (видно в приложении Spotify на телефоне).
+    pub connect: bool,
+    /// Имя устройства в Spotify Connect. По умолчанию — «sp · имя компьютера».
+    pub device_name: Option<String>,
+    /// Пресет эквалайзера (`flat`, `bass`, …) или `custom`.
+    pub eq_preset: String,
+    /// Усиления полос эквалайзера, дБ (60 Гц, 250 Гц, 1 кГц, 4 кГц, 12 кГц).
+    pub eq_gains: Vec<f32>,
+    /// Мышь в интерфейсе: клик по прогрессу, колёсико.
+    pub mouse: bool,
 }
 
 impl Default for Config {
@@ -27,6 +37,11 @@ impl Default for Config {
             normalize: true,
             audio_cache_mb: 2048,
             volume: 70,
+            connect: true,
+            device_name: None,
+            eq_preset: "flat".into(),
+            eq_gains: vec![0.0; 5],
+            mouse: true,
         }
     }
 }
@@ -47,5 +62,22 @@ impl Config {
         let text = toml::to_string_pretty(self)?;
         fs::write(paths::config_file(), text)?;
         Ok(())
+    }
+}
+
+/// Имя компьютера для Spotify Connect.
+pub fn default_device_name() -> String {
+    let host = std::process::Command::new("scutil")
+        .args(["--get", "ComputerName"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| std::env::var("HOST").ok());
+    match host {
+        Some(h) => format!("sp · {h}"),
+        None => "sp".into(),
     }
 }

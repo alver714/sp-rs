@@ -163,23 +163,13 @@ fn status_text(st: &PlayerState) -> String {
 }
 
 fn parse_seek(s: &str, st: &PlayerState) -> Result<Request> {
-    let rel = s.starts_with('+') || s.starts_with('-');
-    let body = s.trim_start_matches(['+', '-']);
-    let ms: i64 = if let Some((m, sec)) = body.split_once(':') {
-        (m.parse::<i64>()? * 60 + sec.parse::<i64>()?) * 1000
-    } else {
-        (body.parse::<f64>()? * 1000.0) as i64
-    };
-    let _ = st;
-    Ok(if rel {
-        Request::SeekBy {
-            delta_ms: if s.starts_with('-') { -ms } else { ms },
-        }
-    } else {
-        Request::Seek {
-            ms: ms.max(0) as u32,
-        }
-    })
+    let dur = st.track.as_ref().map_or(0, |t| t.duration_ms);
+    if dur == 0 {
+        bail!("ничего не играет");
+    }
+    let ms = crate::tui::parse_seek_arg(s, st.position_now(), dur)
+        .ok_or_else(|| anyhow!("формат: 1:23, 83, +30, -10 или 50%"))?;
+    Ok(Request::Seek { ms })
 }
 
 pub enum Oneshot {
@@ -190,6 +180,7 @@ pub enum Oneshot {
     Status(bool),
     Search(Vec<String>),
     Queue,
+    Devices,
     Stop,
 }
 
@@ -319,6 +310,34 @@ pub async fn oneshot(cmd: Oneshot) -> Result<()> {
             }
             if st.up_next_total > st.up_next.len() {
                 println!("     … ещё {}", st.up_next_total - st.up_next.len());
+            }
+        }
+        Oneshot::Devices => {
+            let Response::Devices(list) = c.request(Request::Devices).await? else {
+                bail!("неожиданный ответ");
+            };
+            if list.is_empty() {
+                println!("устройств не видно — открой Spotify на телефоне, колонке или ТВ");
+            }
+            for d in list {
+                let mut tags = vec![];
+                if d.active {
+                    tags.push("▶ играет");
+                }
+                if d.this {
+                    tags.push("это sp");
+                }
+                if d.restricted {
+                    tags.push("без управления");
+                }
+                let vol = d.volume.map(|v| format!("{v}%")).unwrap_or_default();
+                println!(
+                    "{:<12} {:<32} {:>4}  {}",
+                    d.kind,
+                    trunc(&d.name, 32),
+                    vol,
+                    tags.join(", ")
+                );
             }
         }
         Oneshot::Stop => unreachable!(),

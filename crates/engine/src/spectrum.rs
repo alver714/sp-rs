@@ -112,28 +112,45 @@ impl Tap {
 }
 
 /// Обёртка над настоящим аудиовыходом.
+/// Эквалайзер → перехват для визуализатора → настоящий выход.
 pub struct TapSink {
     pub inner: Box<dyn Sink>,
     pub tap: Arc<Tap>,
+    pub eq: Arc<Mutex<crate::eq::Equalizer>>,
+    /// Своё на каждый плеер: у фильтра есть история сэмплов.
+    pub vocal: crate::vocal::VocalRemover,
+    /// Сколько голоса убрать, 0..=100 — общее для всех плееров.
+    pub vocal_cut: Arc<std::sync::atomic::AtomicU8>,
 }
 
 impl Sink for TapSink {
     fn start(&mut self) -> SinkResult<()> {
         self.tap.reset();
+        self.vocal.reset();
         self.inner.start()
     }
 
     fn stop(&mut self) -> SinkResult<()> {
         let r = self.inner.stop();
         self.tap.reset();
+        self.vocal.reset();
         r
     }
 
     fn write(&mut self, packet: AudioPacket, converter: &mut Converter) -> SinkResult<()> {
-        if let AudioPacket::Samples(s) = &packet {
-            self.tap.push(s);
+        match packet {
+            AudioPacket::Samples(mut s) => {
+                let cut = self.vocal_cut.load(std::sync::atomic::Ordering::Relaxed);
+                self.vocal.set_cut(cut as f64 / 100.0);
+                self.vocal.process(&mut s);
+                if let Ok(mut eq) = self.eq.lock() {
+                    eq.process(&mut s);
+                }
+                self.tap.push(&s);
+                self.inner.write(AudioPacket::Samples(s), converter)
+            }
+            raw => self.inner.write(raw, converter),
         }
-        self.inner.write(packet, converter)
     }
 }
 

@@ -66,6 +66,8 @@ enum Cmd {
         query: Vec<String>,
     },
     Queue,
+    /// Устройства Spotify Connect
+    Devices,
     /// Выключить музыку и демон
     Stop,
 }
@@ -117,6 +119,7 @@ async fn run() -> Result<()> {
         Cmd::Status { json } => cli::oneshot(Oneshot::Status(json)).await,
         Cmd::Search { query } => cli::oneshot(Oneshot::Search(query)).await,
         Cmd::Queue => cli::oneshot(Oneshot::Queue).await,
+        Cmd::Devices => cli::oneshot(Oneshot::Devices).await,
         Cmd::Stop => cli::oneshot(Oneshot::Stop).await,
     }
 }
